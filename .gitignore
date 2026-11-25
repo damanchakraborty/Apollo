@@ -1,0 +1,28 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Node
+node_modules/
+dist/
+
+# Local configuration
+.env
+.env.*
+
+# User data
+*.db
+*.db-shm
+*.db-wal
+*.sqlite3
+images/
+models/
+
+# Logs
+*.log
+
+# Editors
+.vscode/
+.idea/
