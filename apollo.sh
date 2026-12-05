@@ -11,6 +11,9 @@ FRONTEND="$PROJECT/frontend"
 BACKEND_PORT=8000
 FRONTEND_PORT=5174
 
+HOST="0.0.0.0"
+LOCAL_HOST="127.0.0.1"
+
 mkdir -p "$DATA/logs" "$DATA/pids"
 
 stop_port() {
@@ -25,6 +28,30 @@ stop_port() {
     fi
 }
 
+get_lan_ip() {
+    IP=""
+
+    # Preferred method on Linux
+    if command -v ip >/dev/null 2>&1; then
+        IP=$(ip -4 route get 1.1.1.1 2>/dev/null |
+            awk '{
+                for (i = 1; i <= NF; i++) {
+                    if ($i == "src") {
+                        print $(i + 1)
+                        exit
+                    }
+                }
+            }')
+    fi
+
+    # Fallback
+    if [ -z "$IP" ] && command -v hostname >/dev/null 2>&1; then
+        IP=$(hostname -I 2>/dev/null | awk '{print $1}')
+    fi
+
+    echo "$IP"
+}
+
 start_backend() {
     echo "Starting APOLLO backend..."
     stop_port "$BACKEND_PORT"
@@ -33,7 +60,7 @@ start_backend() {
 
     nohup "$PROJECT/.venv/bin/python" -m uvicorn \
         app.main:app \
-        --host 127.0.0.1 \
+        --host "$HOST" \
         --port "$BACKEND_PORT" \
         > "$DATA/logs/backend.log" 2>&1 &
 
@@ -47,7 +74,7 @@ start_frontend() {
     cd "$FRONTEND" || exit 1
 
     nohup npm run dev -- \
-        --host 127.0.0.1 \
+        --host "$HOST" \
         --port "$FRONTEND_PORT" \
         > "$DATA/logs/frontend.log" 2>&1 &
 
@@ -57,30 +84,91 @@ start_frontend() {
 start_backend
 start_frontend
 
+echo ""
 echo "Waiting for APOLLO services..."
 
 i=0
-until curl -fsS "http://127.0.0.1:$BACKEND_PORT/" >/dev/null 2>&1 ||
+until curl -fsS "http://$LOCAL_HOST:$BACKEND_PORT/docs" >/dev/null 2>&1 ||
       [ "$i" -ge 30 ]; do
     sleep 1
     i=$((i + 1))
 done
 
-i=0
-until curl -fsS "http://127.0.0.1:$FRONTEND_PORT/" >/dev/null 2>&1 ||
-      [ "$i" -ge 30 ]; do
-    sleep 1
-    i=$((i + 1))
-done
-
-echo "Opening APOLLO in your browser..."
-
-if command -v xdg-open >/dev/null 2>&1; then
-    xdg-open "http://127.0.0.1:$FRONTEND_PORT/" >/dev/null 2>&1 &
-    xdg-open "http://127.0.0.1:$BACKEND_PORT/docs" >/dev/null 2>&1 &
-else
-    echo "Open http://127.0.0.1:$FRONTEND_PORT/"
-    echo "API docs: http://127.0.0.1:$BACKEND_PORT/docs"
+BACKEND_OK=0
+if curl -fsS "http://$LOCAL_HOST:$BACKEND_PORT/docs" >/dev/null 2>&1; then
+    BACKEND_OK=1
 fi
 
-echo "APOLLO launched."
+i=0
+until curl -fsS "http://$LOCAL_HOST:$FRONTEND_PORT/" >/dev/null 2>&1 ||
+      [ "$i" -ge 30 ]; do
+    sleep 1
+    i=$((i + 1))
+done
+
+FRONTEND_OK=0
+if curl -fsS "http://$LOCAL_HOST:$FRONTEND_PORT/" >/dev/null 2>&1; then
+    FRONTEND_OK=1
+fi
+
+LAN_IP=$(get_lan_ip)
+
+echo ""
+echo "========================================"
+echo "             APOLLO STATUS"
+echo "========================================"
+
+if [ "$BACKEND_OK" -eq 1 ]; then
+    echo "[OK] Backend running"
+else
+    echo "[ERROR] Backend failed to start"
+    echo "Check: $DATA/logs/backend.log"
+fi
+
+if [ "$FRONTEND_OK" -eq 1 ]; then
+    echo "[OK] Frontend running"
+else
+    echo "[ERROR] Frontend failed to start"
+    echo "Check: $DATA/logs/frontend.log"
+fi
+
+echo ""
+echo "LOCAL ACCESS"
+echo "Frontend:  http://127.0.0.1:$FRONTEND_PORT/"
+echo "Backend:   http://127.0.0.1:$BACKEND_PORT/"
+echo "API docs:  http://127.0.0.1:$BACKEND_PORT/docs"
+
+echo ""
+echo "PHONE / LAN ACCESS"
+
+if [ -n "$LAN_IP" ]; then
+    echo "Frontend:  http://$LAN_IP:$FRONTEND_PORT/"
+    echo "Backend:   http://$LAN_IP:$BACKEND_PORT/"
+    echo "API docs:  http://$LAN_IP:$BACKEND_PORT/docs"
+    echo ""
+    echo "Connect your phone to the same Wi-Fi network."
+else
+    echo "Could not detect your LAN IP."
+    echo "Check your network connection."
+fi
+
+echo ""
+echo "Logs:"
+echo "Backend:  $DATA/logs/backend.log"
+echo "Frontend: $DATA/logs/frontend.log"
+
+echo "========================================"
+
+echo ""
+echo "Opening APOLLO locally..."
+
+if command -v xdg-open >/dev/null 2>&1; then
+    if [ "$FRONTEND_OK" -eq 1 ]; then
+        xdg-open "http://127.0.0.1:$FRONTEND_PORT/" >/dev/null 2>&1 &
+    fi
+else
+    echo "Open http://127.0.0.1:$FRONTEND_PORT/"
+fi
+
+echo ""
+echo "APOLLO launcher finished."
