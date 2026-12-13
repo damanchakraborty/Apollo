@@ -3,7 +3,8 @@
 
 # APOLLO launcher — shell independent
 
-PROJECT="$HOME/Projects/APOLLO"
+
+PROJECT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 DATA="$HOME/.local/share/apollo"
 BACKEND="$PROJECT/backend"
 FRONTEND="$PROJECT/frontend"

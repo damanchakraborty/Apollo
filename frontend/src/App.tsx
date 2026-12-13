@@ -781,6 +781,7 @@ function App() {
             )}
 
             <div className="chat-workspace">
+            <br></br>
               <div className="chat-heading">
                 <div className="chat-heading-title">
                   {historyCollapsed && (
