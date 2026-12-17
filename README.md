@@ -73,7 +73,7 @@ Apollo-main/
 ### 1. Clone the repository
 
 ```bash
-git clone <[YOUR_REPOSITORY_URL](https://github.com/damanchakraborty/Apollo.git)>
+git clone https://github.com/damanchakraborty/Apollo.git
 cd Apollo
 ```
 
@@ -185,7 +185,7 @@ Contributions, bug reports, and ideas are welcome. If you are opening an issue, 
 
 ## 📄 License
 
-No license file was included in this repository snapshot. Until a license is added, all rights remain with the copyright holder; please do not assume the project is open source or reuse it under an unstated license.
+This user does not understand how licenses work so for now he isn't mentioning any.
 
 ---
 
