@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import {
   Activity, Bot, Cpu, MessageSquare, RefreshCw,
   Send, Wifi, WifiOff, Plus, Trash2, Power,
@@ -8,6 +8,13 @@ import {
 import "./App.css";
 
 const API = "";
+
+async function apiFetch(input: RequestInfo | URL, init: RequestInit = {}) {
+  const headers = new Headers(init.headers);
+  const token = localStorage.getItem("apollo_token");
+  if (token) headers.set("Authorization", `Bearer ${token}`);
+  return fetch(input, { ...init, headers });
+}
 
 type Model = {
   name: string;
@@ -39,6 +46,13 @@ type Memory = {
 
 function App() {
   const [page, setPage] = useState("Chat");
+  const [authUser, setAuthUser] = useState<{ id: string; username: string } | null>(null);
+  const [authMode, setAuthMode] = useState<"login" | "register">("login");
+  const [authUsername, setAuthUsername] = useState("");
+  const [authPassword, setAuthPassword] = useState("");
+  const [authError, setAuthError] = useState("");
+  const [authBusy, setAuthBusy] = useState(false);
+  const [authChecking, setAuthChecking] = useState(true);
 
   const [models, setModels] = useState<Model[]>([]);
   const [runningModels, setRunningModels] = useState<any[]>([]);
@@ -118,7 +132,7 @@ function App() {
 
   async function refreshConversations() {
     try {
-      const response = await fetch(`${API}/api/conversations`);
+      const response = await apiFetch(`${API}/api/conversations`);
       if (!response.ok) throw new Error(await response.text());
 
       const data = await response.json();
@@ -151,7 +165,7 @@ function App() {
     if (chatLoading || !conversationsLoaded) return;
 
     try {
-      const response = await fetch(`${API}/api/conversations`, {
+      const response = await apiFetch(`${API}/api/conversations`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({}),
@@ -176,7 +190,7 @@ function App() {
     if (newTitle === null || !newTitle.trim()) return;
 
     try {
-      const response = await fetch(`${API}/api/conversations/${encodeURIComponent(id)}`, {
+      const response = await apiFetch(`${API}/api/conversations/${encodeURIComponent(id)}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ title: newTitle.trim().slice(0, 80) }),
@@ -197,7 +211,7 @@ function App() {
     if (!confirmed) return;
 
     try {
-      const response = await fetch(`${API}/api/conversations/${encodeURIComponent(id)}`, {
+      const response = await apiFetch(`${API}/api/conversations/${encodeURIComponent(id)}`, {
         method: "DELETE",
       });
       if (!response.ok) throw new Error(await response.text());
@@ -209,13 +223,61 @@ function App() {
     }
   }
 
+  async function finishAuthentication(payload: any) {
+    localStorage.setItem("apollo_token", payload.token);
+    setAuthUser(payload.user);
+    setAuthPassword("");
+    setAuthError("");
+    setConversationsLoaded(false);
+    await Promise.all([refreshConversations(), refreshModels(), refreshHealth()]);
+    try {
+      const response = await apiFetch(`${API}/api/preferences`);
+      if (response.ok) {
+        const data = await response.json();
+        if (data.preferences?.selectedModel) setSelectedModel(data.preferences.selectedModel);
+      }
+    } catch { /* Preferences are optional; defaults remain available. */ }
+  }
+
+  async function submitAuthentication(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (authBusy) return;
+    setAuthBusy(true);
+    setAuthError("");
+    try {
+      const response = await fetch(`${API}/api/auth/${authMode === "register" ? "register" : "login"}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ username: authUsername.trim(), password: authPassword }),
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.detail ?? "Authentication failed.");
+      await finishAuthentication(data);
+    } catch (error) {
+      setAuthError(error instanceof Error ? error.message : "Could not connect to APOLLO.");
+    } finally {
+      setAuthBusy(false);
+    }
+  }
+
+  async function signOut() {
+    try { await apiFetch(`${API}/api/auth/logout`, { method: "POST" }); } catch { /* Local sign-out still proceeds. */ }
+    localStorage.removeItem("apollo_token");
+    setAuthUser(null);
+    setConversations([]);
+    setActiveConversationId(null);
+    setMemories([]);
+    setConversationsLoaded(false);
+    setPage("Chat");
+  }
+
   // ------------------------------------------
   // MEMORY MANAGEMENT
   // ------------------------------------------
 
   async function refreshMemories() {
     try {
-      const response = await fetch(
+      const response = await apiFetch(
         `${API}/api/memories?search=${encodeURIComponent(memorySearch)}`
       );
 
@@ -241,7 +303,7 @@ function App() {
     try {
       const isEditing = editingMemory !== null;
 
-      const response = await fetch(
+      const response = await apiFetch(
         isEditing
           ? `${API}/api/memories/${editingMemory}`
           : `${API}/api/memories`,
@@ -286,7 +348,7 @@ function App() {
     if (!window.confirm("Permanently delete this memory?")) return;
 
     try {
-      const response = await fetch(`${API}/api/memories/${id}`, {
+      const response = await apiFetch(`${API}/api/memories/${id}`, {
         method: "DELETE",
       });
 
@@ -307,7 +369,7 @@ function App() {
 
   async function refreshHealth() {
     try {
-      const response = await fetch(`${API}/api/health`);
+      const response = await apiFetch(`${API}/api/health`);
       if (!response.ok) throw new Error();
 
       setHealth(await response.json());
@@ -325,8 +387,8 @@ function App() {
   async function refreshModels() {
     try {
       const [installedResponse, runningResponse] = await Promise.all([
-        fetch(`${API}/api/models`),
-        fetch(`${API}/api/models/running`),
+        apiFetch(`${API}/api/models`),
+        apiFetch(`${API}/api/models/running`),
       ]);
 
       if (!installedResponse.ok || !runningResponse.ok) {
@@ -365,7 +427,7 @@ function App() {
     setModelError("");
 
     try {
-      const response = await fetch(`${API}/api/models/pull`, {
+      const response = await apiFetch(`${API}/api/models/pull`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ model: name }),
@@ -426,7 +488,7 @@ function App() {
     setModelError("");
 
     try {
-      const response = await fetch(`${API}/api/models/unload`, {
+      const response = await apiFetch(`${API}/api/models/unload`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ model: name }),
@@ -454,7 +516,7 @@ function App() {
     setModelError("");
 
     try {
-      const response = await fetch(`${API}/api/models/delete`, {
+      const response = await apiFetch(`${API}/api/models/delete`, {
         method: "DELETE",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ model: name }),
@@ -503,7 +565,7 @@ function App() {
 
     if (!conversation) {
       try {
-        const createResponse = await fetch(`${API}/api/conversations`, {
+        const createResponse = await apiFetch(`${API}/api/conversations`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({}),
@@ -542,7 +604,7 @@ function App() {
     setApiError("");
 
     try {
-      const response = await fetch(`${API}/api/chat`, {
+      const response = await apiFetch(`${API}/api/chat`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -614,8 +676,28 @@ function App() {
 
   useEffect(() => {
     refreshHealth();
-    refreshModels();
-    refreshConversations();
+    const token = localStorage.getItem("apollo_token");
+    if (!token) {
+      setAuthChecking(false);
+      return;
+    }
+    apiFetch(`${API}/api/auth/me`)
+      .then(async (response) => {
+        if (!response.ok) throw new Error("Session expired");
+        const data = await response.json();
+        setAuthUser(data.user);
+        await Promise.all([refreshConversations(), refreshModels()]);
+        const prefs = await apiFetch(`${API}/api/preferences`);
+        if (prefs.ok) {
+          const values = (await prefs.json()).preferences ?? {};
+          if (values.selectedModel) setSelectedModel(values.selectedModel);
+        }
+      })
+      .catch(() => {
+        localStorage.removeItem("apollo_token");
+        setAuthUser(null);
+      })
+      .finally(() => setAuthChecking(false));
   }, []);
 
   useEffect(() => {
@@ -633,6 +715,35 @@ function App() {
   // INTERFACE
   // ------------------------------------------
 
+  if (authChecking) {
+    return <div className="auth-screen"><div className="auth-card"><div className="auth-mark"><Bot size={30} /></div><h1>APOLLO</h1><p>Preparing your workspace…</p></div></div>;
+  }
+
+  if (!authUser) {
+    return (
+      <div className="auth-screen">
+        <div className="auth-glow" />
+        <form className="auth-card" onSubmit={submitAuthentication}>
+          <div className="auth-mark"><Bot size={30} /></div>
+          <div className="auth-eyebrow">PERSONAL AI PLATFORM</div>
+          <h1>Welcome to APOLLO</h1>
+          <p className="auth-subtitle">Your own space for ideas, conversations and intelligence.</p>
+          <div className="auth-tabs">
+            <button type="button" className={authMode === "login" ? "active" : ""} onClick={() => { setAuthMode("login"); setAuthError(""); }}>Sign in</button>
+            <button type="button" className={authMode === "register" ? "active" : ""} onClick={() => { setAuthMode("register"); setAuthError(""); }}>Create account</button>
+          </div>
+          <label className="auth-label">Username</label>
+          <input className="auth-input" autoComplete="username" value={authUsername} onChange={(e) => setAuthUsername(e.target.value)} placeholder="Choose a username" minLength={authMode === "register" ? 3 : 1} maxLength={32} required />
+          <label className="auth-label">Password</label>
+          <input className="auth-input" type="password" autoComplete={authMode === "register" ? "new-password" : "current-password"} value={authPassword} onChange={(e) => setAuthPassword(e.target.value)} placeholder={authMode === "register" ? "At least 8 characters" : "Your password"} minLength={authMode === "register" ? 8 : 1} maxLength={128} required />
+          {authError && <div className="auth-error">{authError}</div>}
+          <button className="auth-submit" type="submit" disabled={authBusy}>{authBusy ? "Please wait…" : authMode === "register" ? "Create your account" : "Sign in to APOLLO"}</button>
+          <div className="auth-footnote">{authMode === "register" ? "Your chats and preferences will be private to your account." : "Sign in to continue to your personal workspace."}</div>
+        </form>
+      </div>
+    );
+  }
+
   return (
     <div className="app">
       <aside className="sidebar">
@@ -643,6 +754,7 @@ function App() {
             <span>Personal AI platform</span>
           </div>
         </div>
+        <div className="account-strip"><div className="account-avatar">{authUser.username.slice(0, 1).toUpperCase()}</div><div className="account-meta" title={authUser.id}><strong>{authUser.username}</strong><span>ID · {authUser.id.slice(0, 8)}</span></div><button className="account-logout" onClick={signOut} title="Sign out"><Power size={16} /></button></div>
 
         <div className="nav-label">WORKSPACE</div>
 
@@ -804,7 +916,15 @@ function App() {
                   <Cpu size={16} />
                   <select
                     value={selectedModel}
-                    onChange={(e) => setSelectedModel(e.target.value)}
+                    onChange={async (e) => {
+                      const value = e.target.value;
+                      setSelectedModel(value);
+                      await apiFetch(`${API}/api/preferences`, {
+                        method: "PUT",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify({ preferences: { selectedModel: value } }),
+                      });
+                    }}
                   >
                     {models.map((m) => (
                       <option key={m.name} value={m.name}>{m.name}</option>
@@ -844,7 +964,7 @@ function App() {
                         {message.images?.length ? (
                           <div className="apollo-message-images">
                             {message.images.map((img, imageIndex) => (
-                              <img key={imageIndex} src={img.url.startsWith("data:") ? img.url : `${API}${img.url}`} alt="Attached image" />
+                              <img key={imageIndex} src={img.url.startsWith("data:") ? img.url : `${API}${img.url}?access_token=${encodeURIComponent(localStorage.getItem("apollo_token") ?? "")}`} alt="Attached image" />
                             ))}
                           </div>
                         ) : null}
@@ -1169,6 +1289,11 @@ function App() {
                           className="secondary-button"
                           onClick={() => {
                             setSelectedModel(m.name);
+                            apiFetch(`${API}/api/preferences`, {
+                              method: "PUT",
+                              headers: { "Content-Type": "application/json" },
+                              body: JSON.stringify({ preferences: { selectedModel: m.name } }),
+                            });
                             setPage("Chat");
                           }}
                         >

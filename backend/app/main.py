@@ -4,15 +4,19 @@ import logging
 import os
 import re
 import time
+import hashlib
+import secrets
+import hmac
+from contextvars import ContextVar
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Optional
 from uuid import uuid4
 
 import httpx
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, StreamingResponse, JSONResponse
 from pydantic import BaseModel, Field
 
 from app.database import database, init_db
@@ -29,6 +33,8 @@ DATA_DIR = Path(
     os.getenv("APOLLO_DATA_DIR", str(Path.home() / ".local" / "share" / "apollo"))
 ).expanduser()
 IMAGE_DIR = DATA_DIR / "images"
+
+current_user: ContextVar[Optional[str]] = ContextVar("apollo_current_user", default=None)
 
 DEBUG_CHAT = os.getenv("APOLLO_DEBUG_CHAT", "false").lower() in ("1", "true", "yes")
 
@@ -137,8 +143,148 @@ app.add_middleware(
     ],
     allow_credentials=False,
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
-    allow_headers=["Content-Type"],
+    allow_headers=["Content-Type", "Authorization"],
 )
+
+
+class RegisterRequest(BaseModel):
+    username: str = Field(min_length=3, max_length=32, pattern=r"^[a-zA-Z0-9_.-]+$")
+    password: str = Field(min_length=8, max_length=128)
+
+
+class LoginRequest(BaseModel):
+    username: str = Field(min_length=1, max_length=32)
+    password: str = Field(min_length=1, max_length=128)
+
+
+class PreferencesUpdate(BaseModel):
+    preferences: dict
+
+
+def hash_password(password: str, salt: Optional[bytes] = None) -> str:
+    salt = salt or secrets.token_bytes(16)
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode(), salt, 310000)
+    return f"{salt.hex()}:{digest.hex()}"
+
+
+def verify_password(password: str, encoded: str) -> bool:
+    try:
+        salt_hex, expected = encoded.split(":", 1)
+        actual = hash_password(password, bytes.fromhex(salt_hex)).split(":", 1)[1]
+        return hmac.compare_digest(actual, expected)
+    except (ValueError, TypeError):
+        return False
+
+
+@app.middleware("http")
+async def authenticate_api_request(request: Request, call_next):
+    path = request.url.path
+    public = path in {"/api/health", "/api/auth/register", "/api/auth/login"}
+    if path.startswith("/api/") and not public and request.method != "OPTIONS":
+        header = request.headers.get("authorization", "")
+        scheme, _, token = header.partition(" ")
+        if path.startswith("/api/images/") and not token:
+            token = request.query_params.get("access_token", "")
+        if (scheme.lower() != "bearer" and not (path.startswith("/api/images/") and token)) or not token:
+            return JSONResponse({"detail": "Authentication required"}, status_code=401)
+        token_hash = hashlib.sha256(token.encode()).hexdigest()
+        with database() as db:
+            session = db.execute("SELECT user_id FROM sessions WHERE token_hash = ?", (token_hash,)).fetchone()
+        if session is None:
+            return JSONResponse({"detail": "Session expired or invalid"}, status_code=401)
+        context_token = current_user.set(session["user_id"])
+        try:
+            return await call_next(request)
+        finally:
+            current_user.reset(context_token)
+    return await call_next(request)
+
+
+def user_id() -> str:
+    value = current_user.get()
+    if not value:
+        raise HTTPException(401, "Authentication required")
+    return value
+
+
+@app.post("/api/auth/register")
+async def register(request: RegisterRequest):
+    username = request.username.strip()
+    uid = str(uuid4())
+    token = secrets.token_urlsafe(36)
+    now = time.time()
+    with database() as db:
+        try:
+            db.execute("INSERT INTO users (id, username, password_hash, created_at) VALUES (?, ?, ?, ?)",
+                       (uid, username, hash_password(request.password), now))
+        except Exception as exc:
+            if "UNIQUE" in str(exc).upper():
+                raise HTTPException(409, "That username is already taken") from exc
+            raise
+        # Preserve legacy single-user data by assigning unowned records to the first account.
+        db.execute("UPDATE conversations SET user_id = ? WHERE user_id IS NULL", (uid,))
+        db.execute("UPDATE memories SET user_id = ? WHERE user_id IS NULL", (uid,))
+        db.execute("UPDATE settings SET user_id = ? WHERE user_id IS NULL", (uid,))
+        db.execute("INSERT INTO sessions (token_hash, user_id, created_at) VALUES (?, ?, ?)",
+                   (hashlib.sha256(token.encode()).hexdigest(), uid, now))
+    return {"token": token, "user": {"id": uid, "username": username}}
+
+
+@app.post("/api/auth/login")
+async def login(request: LoginRequest):
+    with database() as db:
+        row = db.execute("SELECT id, username, password_hash FROM users WHERE username = ? COLLATE NOCASE",
+                         (request.username.strip(),)).fetchone()
+        if row is None or not verify_password(request.password, row["password_hash"]):
+            raise HTTPException(401, "Incorrect username or password")
+        token = secrets.token_urlsafe(36)
+        db.execute("INSERT INTO sessions (token_hash, user_id, created_at) VALUES (?, ?, ?)",
+                   (hashlib.sha256(token.encode()).hexdigest(), row["id"], time.time()))
+    return {"token": token, "user": {"id": row["id"], "username": row["username"]}}
+
+
+@app.get("/api/auth/me")
+async def auth_me():
+    uid = user_id()
+    with database() as db:
+        row = db.execute("SELECT id, username, created_at FROM users WHERE id = ?", (uid,)).fetchone()
+    if row is None:
+        raise HTTPException(401, "User not found")
+    return {"user": dict(row)}
+
+
+@app.post("/api/auth/logout")
+async def logout(request: Request):
+    token = request.headers.get("authorization", "").partition(" ")[2]
+    if token:
+        with database() as db:
+            db.execute("DELETE FROM sessions WHERE token_hash = ?", (hashlib.sha256(token.encode()).hexdigest(),))
+    return {"status": "logged_out"}
+
+
+@app.get("/api/preferences")
+async def get_preferences():
+    with database() as db:
+        rows = db.execute("SELECT key, value FROM settings WHERE user_id = ?", (user_id(),)).fetchall()
+    preferences = {}
+    for row in rows:
+        try: preferences[row["key"]] = json.loads(row["value"])
+        except (ValueError, TypeError): preferences[row["key"]] = row["value"]
+    return {"preferences": preferences}
+
+
+@app.put("/api/preferences")
+async def put_preferences(request: PreferencesUpdate):
+    uid = user_id()
+    now = time.time()
+    with database() as db:
+        for key, value in request.preferences.items():
+            if not re.fullmatch(r"[a-zA-Z0-9_.-]{1,64}", key):
+                raise HTTPException(400, "Invalid preference key")
+            db.execute("""INSERT INTO settings(user_id,key,value,updated_at) VALUES(?,?,?,?)
+                ON CONFLICT(user_id,key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at""",
+                (uid, key, json.dumps(value), now))
+    return await get_preferences()
 
 
 # --------------------------------------------------
@@ -272,15 +418,15 @@ def save_image_attachment(db, message_id: int, image_data: str) -> None:
 # CONVERSATION HELPERS
 # --------------------------------------------------
 
-def get_conversation(conversation_id: str):
+def get_conversation(conversation_id: str, user_id: str):
     with database() as db:
         row = db.execute(
             """
             SELECT id, title, created_at, updated_at
             FROM conversations
-            WHERE id = ?
+            WHERE id = ? AND user_id = ?
             """,
-            (conversation_id,),
+            (conversation_id, user_id),
         ).fetchone()
 
         if row is None:
@@ -332,7 +478,7 @@ def memory_tokens(text: str) -> set[str]:
     return {word for word in words if len(word) > 2 and word not in STOPWORDS}
 
 
-def retrieve_memories(query: str, limit: int = 6):
+def retrieve_memories(query: str, user_id: str, limit: int = 6):
     query_tokens = memory_tokens(query)
     if not query_tokens:
         return []
@@ -342,8 +488,10 @@ def retrieve_memories(query: str, limit: int = 6):
             """
             SELECT id, content, category, source
             FROM memories
+            WHERE user_id = ?
             ORDER BY updated_at DESC
-            """
+            """,
+            (user_id,),
         ).fetchall()
 
     scored = []
@@ -365,8 +513,8 @@ def retrieve_memories(query: str, limit: int = 6):
     return scored[:limit]
 
 
-def build_memory_context(query: str) -> str:
-    memories = retrieve_memories(query)
+def build_memory_context(query: str, user_id: str) -> str:
+    memories = retrieve_memories(query, user_id)
     if not memories:
         return ""
 
@@ -412,10 +560,12 @@ async def get_image(image_id: str):
         row = db.execute(
             """
             SELECT filename, mime_type
-            FROM message_images
-            WHERE id = ?
+            FROM message_images mi
+            JOIN messages m ON m.id = mi.message_id
+            JOIN conversations c ON c.id = m.conversation_id
+            WHERE mi.id = ? AND c.user_id = ?
             """,
-            (image_id,),
+            (image_id, user_id()),
         ).fetchone()
 
     if row is None:
@@ -443,8 +593,10 @@ async def list_conversations():
             """
             SELECT id, title, created_at, updated_at
             FROM conversations
+            WHERE user_id = ?
             ORDER BY updated_at DESC
-            """
+            """,
+            (user_id(),),
         ).fetchall()
 
         result = []
@@ -481,12 +633,12 @@ async def create_conversation(request: ConversationCreate):
     with database() as db:
         db.execute(
             """
-            INSERT INTO conversations (id, title, created_at, updated_at)
-            VALUES (?, ?, ?, ?)
+            INSERT INTO conversations (id, user_id, title, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?)
             """,
-            (conversation_id, request.title, now, now),
+            (conversation_id, user_id(), request.title, now, now),
         )
-    return get_conversation(conversation_id)
+    return get_conversation(conversation_id, user_id())
 
 
 @app.patch("/api/conversations/{conversation_id}")
@@ -503,21 +655,21 @@ async def rename_conversation(
             """
             UPDATE conversations
             SET title = ?, updated_at = ?
-            WHERE id = ?
+            WHERE id = ? AND user_id = ?
             """,
-            (title, time.time(), conversation_id),
+            (title, time.time(), conversation_id, user_id()),
         )
         if result.rowcount == 0:
             raise HTTPException(404, "Conversation not found")
-    return get_conversation(conversation_id)
+    return get_conversation(conversation_id, user_id())
 
 
 @app.delete("/api/conversations/{conversation_id}")
 async def delete_conversation(conversation_id: str):
     with database() as db:
         result = db.execute(
-            "DELETE FROM conversations WHERE id = ?",
-            (conversation_id,),
+            "DELETE FROM conversations WHERE id = ? AND user_id = ?",
+            (conversation_id, user_id()),
         )
         if result.rowcount == 0:
             raise HTTPException(404, "Conversation not found")
@@ -537,14 +689,14 @@ async def list_memories(search: str = ""):
                 """
                 SELECT *
                 FROM memories
-                WHERE content LIKE ? OR category LIKE ?
+                WHERE user_id = ? AND (content LIKE ? OR category LIKE ?)
                 ORDER BY updated_at DESC
                 """,
-                (query, query),
+                (user_id(), query, query),
             ).fetchall()
         else:
             rows = db.execute(
-                "SELECT * FROM memories ORDER BY updated_at DESC"
+                "SELECT * FROM memories WHERE user_id = ? ORDER BY updated_at DESC", (user_id(),)
             ).fetchall()
     return {"memories": [dict(row) for row in rows]}
 
@@ -561,15 +713,15 @@ async def create_memory(request: MemoryCreate):
         cursor = db.execute(
             """
             INSERT INTO memories
-                (content, category, source, created_at, updated_at)
-            VALUES (?, ?, 'manual', ?, ?)
+                (user_id, content, category, source, created_at, updated_at)
+            VALUES (?, ?, ?, 'manual', ?, ?)
             """,
-            (content, category, now, now),
+            (user_id(), content, category, now, now),
         )
         memory_id = cursor.lastrowid
         row = db.execute(
-            "SELECT * FROM memories WHERE id = ?",
-            (memory_id,),
+            "SELECT * FROM memories WHERE id = ? AND user_id = ?",
+            (memory_id, user_id()),
         ).fetchone()
     return dict(row)
 
@@ -586,15 +738,15 @@ async def update_memory(memory_id: int, request: MemoryUpdate):
             """
             UPDATE memories
             SET content = ?, category = ?, updated_at = ?
-            WHERE id = ?
+            WHERE id = ? AND user_id = ?
             """,
-            (content, category, time.time(), memory_id),
+            (content, category, time.time(), memory_id, user_id()),
         )
         if result.rowcount == 0:
             raise HTTPException(404, "Memory not found")
         row = db.execute(
-            "SELECT * FROM memories WHERE id = ?",
-            (memory_id,),
+            "SELECT * FROM memories WHERE id = ? AND user_id = ?",
+            (memory_id, user_id()),
         ).fetchone()
     return dict(row)
 
@@ -603,8 +755,8 @@ async def update_memory(memory_id: int, request: MemoryUpdate):
 async def delete_memory(memory_id: int):
     with database() as db:
         result = db.execute(
-            "DELETE FROM memories WHERE id = ?",
-            (memory_id,),
+            "DELETE FROM memories WHERE id = ? AND user_id = ?",
+            (memory_id, user_id()),
         )
         if result.rowcount == 0:
             raise HTTPException(404, "Memory not found")
@@ -740,7 +892,8 @@ async def chat(request: ChatRequest):
     if not await provider.health():
         raise HTTPException(503, "Model provider unavailable")
 
-    conversation = get_conversation(request.conversation_id)
+    uid = user_id()
+    conversation = get_conversation(request.conversation_id, uid)
     if conversation is None:
         raise HTTPException(404, "Conversation not found")
 
@@ -772,24 +925,24 @@ async def chat(request: ChatRequest):
                 """
                 UPDATE conversations
                 SET title = ?, updated_at = ?
-                WHERE id = ?
+                WHERE id = ? AND user_id = ?
                 """,
-                (title, now, request.conversation_id),
+                (title, now, request.conversation_id, user_id()),
             )
         else:
             db.execute(
                 """
                 UPDATE conversations
                 SET updated_at = ?
-                WHERE id = ?
+                WHERE id = ? AND user_id = ?
                 """,
-                (now, request.conversation_id),
+                (now, request.conversation_id, user_id()),
             )
 
     # Build model history directly from database rows. This avoids matching
     # messages by timestamp/content, which can collide for repeated messages.
     messages = [{"role": "system", "content": SYSTEM_PROMPT}]
-    memory_context = build_memory_context(user_message)
+    memory_context = build_memory_context(user_message, uid)
     if memory_context:
         messages[0]["content"] += (
             "\n\nRELEVANT LONG-TERM MEMORIES:\n" + memory_context
@@ -820,7 +973,7 @@ async def chat(request: ChatRequest):
             request.conversation_id,
             request.model,
             len(messages),
-            len(retrieve_memories(user_message)),
+            len(retrieve_memories(user_message, uid)),
         )
 
     async def generate():
@@ -845,9 +998,9 @@ async def chat(request: ChatRequest):
                         """
                         UPDATE conversations
                         SET updated_at = ?
-                        WHERE id = ?
+                        WHERE id = ? AND user_id = ?
                         """,
-                        (time.time(), request.conversation_id),
+                        (time.time(), request.conversation_id, uid),
                     )
 
             yield "data: [DONE]\n\n"
